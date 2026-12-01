@@ -10,18 +10,18 @@ authors = [
 dynamic = ["version"]
 name = "HISP"
 description = "Hydrogen Inventory Simulations of PFCs"
-readme = "README/md"
-requires-python = ">=3.9"
+readme = "README.md"
+requires-python = ">=3.11"
 license = { file = "LICENSE" }
+# FESTIM (with dolfinx) is installed with conda, see README.md
 dependencies = [
-    "h_transport_materials~=0.17",
-    "festim@git+https://github.com/kaelyndunnell/FESTIM@d1b71deed2d0998159b99591951493bffa1f5ca8"]
+    "festim>=2.2",
+    "h_transport_materials>=0.18.3",
+]
 
 classifiers = [
     "Natural Language :: English",
     "Topic :: Scientific/Engineering",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -33,8 +33,8 @@ classifiers = [
 test = ["pytest >= 5.4.3", "pytest-cov"]
 
 [project.urls]
-Homepage = "https://github.com/kaelyndunnell/hisp"
-Issues = "https://github.com/kaelyndunnell/hisp/issues"
+Homepage = "https://github.com/AdriaLlealS/hisp"
+Issues = "https://github.com/AdriaLlealS/hisp/issues"
 
 
 [tool.pytest.ini_options]

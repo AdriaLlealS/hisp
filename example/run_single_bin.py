@@ -19,7 +19,7 @@ import os
 from pathlib import Path
 import importlib
 
-# hisp shims handle PFC-TT path resolution
+import pfctt_path  # noqa: F401  (PFC-Tritium-Transport on sys.path)
 from hisp.new_model import NewModel
 from make_iter_bins import make_iter_bins
 

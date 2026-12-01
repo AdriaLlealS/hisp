@@ -234,7 +234,7 @@ class TestIsotopeDiffusivity:
         fake_bin.bin_configuration.bc_plasma_facing_surface = "Dirichlet - Analyttical implantation approximation"
         model, _ = _build_with_hydrogen(fake_bin, T_fn, flux_fn)
         c_s = {
-            bc.species.name if hasattr(bc.species, "name") else bc.species: bc.value(1.0)
+            bc.species.name if hasattr(bc.species, "name") else bc.species: bc.value((0.0,), 1.0)
             for bc in model.boundary_conditions
             if isinstance(bc, F.FixedConcentrationBC) and callable(bc.value) and bc.subdomain.id == 1
         }

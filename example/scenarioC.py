@@ -7,8 +7,9 @@ Uses Binned_Flux_Data_rad.dat for FP fluxes.
 from pathlib import Path
 import pandas as pd
 
-from hisp.scenario import Pulse, Scenario
-from hisp.plasma_data_handling import PlasmaDataHandling
+import pfctt_path  # noqa: F401  (PFC-Tritium-Transport on sys.path)
+from scenario import Pulse, Scenario
+from plasma_data_handling import PlasmaDataHandling
 
 data_folder = str(Path(__file__).parent / "data")
 

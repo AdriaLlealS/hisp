@@ -24,7 +24,7 @@ def _build_model(bc_plasma_facing, bc_rear, material=None):
     )
     bin_ = FakeBin(material=mat, bin_configuration=config)
 
-    T_fn = lambda x, t: np.full_like(x[0], 500.0)
+    T_fn = lambda x, t: 500.0 + 0.0 * x[0]
     flux_fn = lambda t: 1e20
 
     model, quantities = make_dynamic_mb_model(

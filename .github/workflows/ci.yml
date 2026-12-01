@@ -1,6 +1,3 @@
-# This workflow will install Python dependencies, run tests and lint with a single version of Python
-# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-python
-
 name: CI
 
 on: [pull_request, push]
@@ -9,35 +6,30 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  test:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash -l {0}
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Conda
-        uses: conda-incubator/setup-miniconda@v2
+      # the tests use PFC-TT's scenario, plasma data, bin and material classes
+      - uses: actions/checkout@v4
         with:
-          activate-environment: hisp-env
-          miniforge-version: latest
-          channels: conda-forge
-          environment-file: environment.yml
+          repository: iterorganization/PFC-Tritium-Transport
+          ref: ${{ vars.PFC_TT_REF || 'main' }}
+          path: PFC-Tritium-Transport
 
-      - name: install HISP
-        shell: bash -l {0}
-        run: python -m pip install .[test]
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          activate-environment: hisp
+          environment-file: environment.yml
+          miniforge-version: latest
+
+      - name: Install HISP
+        run: python -m pip install --no-deps -e .
 
       - name: Run tests
-        shell: bash -l {0}
-        run: |
-          pytest test/ --cov hisp --cov-report xml --cov-report term
-
-      - name: Run example
-        shell: bash -l {0}
-        working-directory: examples
-        run: python all_bin_scenario.py
-
-      - name: Run plotting example
-        shell: bash -l {0}
-        working-directory: examples
-        run: jupyter-nbconvert --to notebook plotting.ipynb --execute
+        run: PFC_TT_PATH=$GITHUB_WORKSPACE/PFC-Tritium-Transport python -m pytest tests -v

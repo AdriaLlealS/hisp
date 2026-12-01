@@ -3,9 +3,10 @@
 Replicates the bins from PFC-Tritium-Transport/simulations/scenarioA/input_table.csv
 and materials.csv using real PFC-TT Bin, Material, BinConfiguration, Trap objects.
 """
-from hisp.bin import Bin, BinConfiguration, Material
+import pfctt_path  # noqa: F401  (PFC-Tritium-Transport on sys.path)
+from bins_from_csv.csv_bin import Bin, BinConfiguration
+from materials.materials import Material
 
-# Trigger PFC-TT path resolution (done by hisp.bin above), then import Trap
 from materials.materials import Trap
 
 

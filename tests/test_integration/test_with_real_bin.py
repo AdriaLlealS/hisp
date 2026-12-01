@@ -7,9 +7,6 @@ import pytest
 import numpy as np
 import tempfile
 
-# Trigger PFC-TT path resolution so PFC-TT packages become importable
-import hisp.bin  # noqa: F401
-
 from bins_from_csv.csv_bin import Bin, BinConfiguration
 from materials.materials import Material, Trap
 from hisp.festim_models.new_mb_model import make_dynamic_mb_model
@@ -66,7 +63,7 @@ class TestWithRealBin:
     def test_real_bin_model_construction(self):
         """Full model builds from a real PFC-TT Bin without crashing."""
         bin_ = _make_real_bin()
-        T_fn = lambda x, t: np.full_like(x[0], 500.0)
+        T_fn = lambda x, t: 500.0 + 0.0 * x[0]
         flux_fn = lambda t: 1e20
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -91,7 +88,7 @@ class TestWithRealBin:
     def test_real_bin_model_initialises(self):
         """Model initialises and its internals reflect the bin properties."""
         bin_ = _make_real_bin()
-        T_fn = lambda x, t: np.full_like(x[0], 500.0)
+        T_fn = lambda x, t: 500.0 + 0.0 * x[0]
         flux_fn = lambda t: 1e20
 
         with tempfile.TemporaryDirectory() as tmpdir:

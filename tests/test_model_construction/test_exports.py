@@ -18,7 +18,7 @@ from conftest import FakeBin, FakeBinConfig, FakeMaterial
 def _build_model(profile_export=True, exports=True):
     """Helper to build a model with given export settings."""
     bin_ = FakeBin()
-    T_fn = lambda x, t: np.full_like(x[0], 500.0)
+    T_fn = lambda x, t: 500.0 + 0.0 * x[0]
     flux_fn = lambda t: 1e20
 
     model, quantities = make_dynamic_mb_model(
@@ -69,13 +69,15 @@ class TestModelExports:
         assert "T_profile" not in quantities
 
     def test_exports_false_no_vtx(self):
-        """exports=False suppresses VTXSpeciesExport objects."""
+        """exports=False suppresses the checkpoint export."""
         model, _ = _build_model(exports=False)
-        vtx_exports = [e for e in model.exports if isinstance(e, F.VTXSpeciesExport)]
+        vtx_exports = [e for e in model.exports if isinstance(e, F.SpeciesExport)]
         assert len(vtx_exports) == 0
 
     def test_exports_true_has_vtx(self):
-        """exports=True creates at least one VTXSpeciesExport."""
+        """exports=True creates a checkpoint SpeciesExport of all species."""
         model, _ = _build_model(exports=True)
-        vtx_exports = [e for e in model.exports if isinstance(e, F.VTXSpeciesExport)]
-        assert len(vtx_exports) >= 1
+        vtx_exports = [e for e in model.exports if isinstance(e, F.SpeciesExport)]
+        assert len(vtx_exports) == 1
+        assert vtx_exports[0]._checkpoint
+        assert vtx_exports[0].field == model.species

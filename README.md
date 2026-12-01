@@ -10,51 +10,30 @@ For more advanced use cases — including flexible input handling, detailed phys
 
 ## What HISP Does
 
-For each bin it constructs a FESTIM simulation: it translates the bin geometry (thickness, optional Cu layer, surface area) into the model domain, assigns material parameters and trap definitions, builds time-dependent boundary conditions and implantation source expressions, and selects appropriate boundary-condition types (Robin/Neumann) before assembling and solving the transport equations with adaptive time-stepping. The per-bin outputs (retained inventory, surface fluxes, concentration profiles, and time traces) are exported to JSON for post-processing or aggregation across bins.
+For each bin it builds a FESTIM simulation (a plain `festim.HydrogenTransportProblem`): it translates the bin geometry (thickness, optional Cu layer) into the 1D domain, assigns the material diffusivities (per isotope, optionally from h-transport-materials) and traps, builds the boundary conditions (Robin recombination, Dirichlet, or the analytical surface concentration) and implantation sources, and runs it with adaptive time stepping that hits every pulse edge. The per-bin outputs (inventories, surface fluxes, concentration profiles) are returned to PFC-TT, which writes them to JSON.
+
+Everything that changes in time (particle fluxes, heat flux, temperature, analytical surface concentration) is built once from the PFC-TT scenario as a UFL expression of time (`hisp/time_functions.py`, `hisp/temperature.py`). FESTIM then only updates the time during the run. The same functions return numbers when called with numbers, which PFC-TT uses to record the surface temperature.
+
+Custom temperature models (`temperature_models.py` in a PFC-TT input folder) are therefore called with UFL arguments: write them with arithmetic, `ufl` functions and `hisp.interp` (`numpy.interp` for numbers and UFL expressions), not numpy functions.
 
 ## Dependencies
 
-HISP depends on:
-- [FESTIM](https://github.com/festim-dev/festim) — finite element solver for hydrogen transport
-- [PFC-Tritium-Transport](https://github.com/iterorganization/PFC-Tritium-Transport) — provides bin definitions, material classes, scenario handling, and plasma data
-
-Both are installed as part of the PFC-TT conda environment (see below).
+- [FESTIM](https://github.com/festim-dev/festim) 2.2 (with FEniCS-DOLFINx 0.10) — finite element solver for hydrogen transport
+- [h-transport-materials](https://github.com/RemDelaporteMathurin/h-transport-materials) >= 0.18.3
+- [PFC-Tritium-Transport](https://github.com/iterorganization/PFC-Tritium-Transport) — provides bins, materials, scenarios and plasma data. HISP does not import it: it works with any objects with the same attributes.
 
 ## How to Install
 
-Follow the full installation instructions in the [PFC-Tritium-Transport README](https://github.com/iterorganization/PFC-Tritium-Transport). In summary:
+Follow the installation instructions of [PFC-Tritium-Transport](https://github.com/iterorganization/PFC-Tritium-Transport). In summary:
 
-### 1. Clone PFC-Tritium-Transport
 ```bash
 git clone --branch main https://github.com/iterorganization/PFC-Tritium-Transport.git
-```
-
-### 2. Create the conda environment
-This step installs all core simulation dependencies including **FESTIM** (required by both PFC-Tritium-Transport and HISP), FEniCS-DOLFINx, PETSc, and all other required packages:
-```bash
-conda config --set channel_priority flexible
-conda env create -f PFC-TT.yml
+conda env create -f PFC-Tritium-Transport/PFC-TT.yml
 conda activate PFC-TT
-```
-
-### 3. Register the PFC-TT path
-HISP needs to know where PFC-Tritium-Transport is located on your system at runtime. Register the path once in your conda environment (replace with your actual clone location):
-```bash
-conda env config vars set PFC_TT_PATH="/path/to/your/PFC-Tritium-Transport"
-conda deactivate && conda activate PFC-TT
-```
-
-You can verify it was set correctly with:
-```bash
-conda env config vars list
-```
-
-### 4. Install HISP
-HISP is installed without dependencies since FESTIM and all other requirements are already provided by the PFC-TT conda environment:
-```bash
 pip install --no-deps git+https://github.com/AdriaLlealS/hisp.git@main
-pip install h_transport_materials
 ```
+
+`environment.yml` in this repository is the same environment (named `hisp`). To develop HISP, install your clone in editable mode: `pip install --no-deps -e .`
 
 ## Examples
 
@@ -62,12 +41,13 @@ The `example/` folder contains a working example based on the HISP paper ([Dunne
 
 This example includes the results for a single bin under a specific scenario, along with a simple plotting script to visualise the outputs and the corresponding generated plot.
 
-See [`example/README.md`](example/README.md) for a full description of the example and instructions on how to run it.
+See [`example/README.md`](example/README.md) for a full description of the example and instructions on how to run it (it needs `PFC_TT_PATH`, see below).
 
 ## Running Tests
 
-With the conda environment active and `PFC_TT_PATH` set:
+The tests use PFC-TT classes. With the conda environment active and `PFC_TT_PATH` pointing to your PFC-Tritium-Transport clone:
 ```bash
+conda env config vars set PFC_TT_PATH="/path/to/your/PFC-Tritium-Transport"   # once
 cd /path/to/hisp
 python -m pytest tests/ -v
 ```

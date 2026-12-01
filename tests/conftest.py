@@ -4,10 +4,19 @@ Shared test fixtures for the HISP test suite.
 Defines lightweight fake dataclasses that mimic the PFC-TT interface
 without importing from it.
 """
-import pytest
-import numpy as np
+import os
+import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import List
+
+import numpy as np
+import pytest
+
+# PFC-Tritium-Transport (scenario, plasma data, bins, materials) for the tests that use it
+_pfc_tt_path = os.environ.get("PFC_TT_PATH") or os.environ.get("HISP_PFC_TT_PATH")
+if _pfc_tt_path and str(Path(_pfc_tt_path).resolve()) not in sys.path:
+    sys.path.insert(0, str(Path(_pfc_tt_path).resolve()))
 
 
 # ===========================================================================
@@ -122,7 +131,7 @@ def fake_bin_B():
 def T_fn():
     """Simple constant temperature function T(x, t) = 500 K."""
     def _T(x, t):
-        return np.full_like(x[0], 500.0)
+        return 500.0 + 0.0 * x[0]
     return _T
 
 

@@ -1,5 +1,6 @@
 from .new_mb_model import (
-    make_temperature_function,
+    make_dynamic_mb_model,
+    make_model_with_scenario,
     make_particle_flux_function,
-    compute_flux_values,
+    make_temperature_function,
 )
