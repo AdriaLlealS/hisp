@@ -10,7 +10,7 @@ from hisp.festim_models.new_mb_model import compute_flux_values, build_ufl_flux_
 
 
 def _make_pulse(ramp_up, steady_state, ramp_down, waiting=0, nb_pulses=1,
-                tritium_fraction=0.5, pulse_type="FP"):
+                tritium_fraction=0.5, pulse_type="FP", hydrogen_fraction=0.0):
     pulse = MagicMock()
     pulse.ramp_up = ramp_up
     pulse.steady_state = steady_state
@@ -19,6 +19,7 @@ def _make_pulse(ramp_up, steady_state, ramp_down, waiting=0, nb_pulses=1,
     pulse.total_duration = ramp_up + steady_state + ramp_down + waiting
     pulse.nb_pulses = nb_pulses
     pulse.tritium_fraction = tritium_fraction
+    pulse.hydrogen_fraction = hydrogen_fraction
     pulse.pulse_type = pulse_type
     # GDC attributes (None unless Bake+GDC)
     pulse.gdc_ramp_up = None
@@ -59,6 +60,19 @@ class TestComputeFluxValues:
         assert occ['D_ion'] == pytest.approx(1e20 * 0.7)
         assert occ['T_atom'] == pytest.approx(5e19 * 0.3)
         assert occ['D_atom'] == pytest.approx(5e19 * 0.7)
+
+    def test_hydrogen_fraction_applied(self):
+        """H takes its fraction, T its fraction, and D is what is left."""
+        pulse = _make_pulse(5, 50, 5, tritium_fraction=0.3, hydrogen_fraction=0.2)
+        scenario = _make_scenario([pulse])
+        pdh = _make_plasma_data_handling(ion_flux=1e20, atom_flux=5e19)
+
+        occ = compute_flux_values(scenario, pdh, MagicMock())[0]
+
+        assert occ['H_ion'] == pytest.approx(1e20 * 0.2)
+        assert occ['T_ion'] == pytest.approx(1e20 * 0.3)
+        assert occ['D_ion'] == pytest.approx(1e20 * 0.5)
+        assert occ['H_atom'] + occ['T_atom'] + occ['D_atom'] == pytest.approx(5e19)
 
     def test_timing_stacks_correctly(self):
         """Multiple pulse occurrences produce non-overlapping time intervals."""
@@ -110,6 +124,19 @@ class TestBuildUflFluxExpression:
         }]
         result = build_ufl_flux_expression(occs)
         assert len(result) == 4
+        for fn in result:
+            assert callable(fn)
+
+    def test_returns_six_callables_with_hydrogen(self):
+        """include_hydrogen appends H_ion and H_atom."""
+        occs = [{
+            'start': 0, 'end': 100,
+            'pulse': _make_pulse(5, 50, 5),
+            'D_ion': 1e20, 'D_atom': 5e19, 'T_ion': 3e19, 'T_atom': 1e19,
+            'H_ion': 2e19, 'H_atom': 1e19,
+        }]
+        result = build_ufl_flux_expression(occs, include_hydrogen=True)
+        assert len(result) == 6
         for fn in result:
             assert callable(fn)
 

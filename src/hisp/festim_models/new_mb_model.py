@@ -6,6 +6,7 @@ trap parameters, and simulation settings stored in a Bin object.
 """
 
 from typing import Callable, Tuple, Dict, Union, List, Optional
+from dataclasses import dataclass
 from numpy.typing import NDArray
 import numpy as np
 import festim as F
@@ -27,6 +28,7 @@ from ufl import conditional, lt, ge, And
 import h_transport_materials as htm
 from scipy.optimize import bisect
 import math
+from itertools import combinations_with_replacement
 import inspect
 
 # Constants
@@ -34,6 +36,88 @@ kB_J = 1.380649e-23      # J/K
 eV_to_J = 1.602176634e-19  # J/eV
 implantation_range = 3e-9  # m (TODO: make this depend on incident energy)
 width = 1e-9  # m (implantation distribution sigma)
+# Hydrogen isotopes, in species order. H is only added to a model when hydrogen
+# fluxes are given (see make_dynamic_mb_model), so D-T runs keep their cost.
+ISOTOPES = ("H", "D", "T")
+# Atomic masses (u), used to scale the diffusivity from one isotope to another
+ISOTOPE_MASSES = {"H": 1.00782503, "D": 2.01410178, "T": 3.01604928}
+
+
+@dataclass
+class IsotopeDiffusion:
+    """Diffusion and trapping parameters of one hydrogen isotope in a material."""
+
+    D0: float  # m^2/s
+    E_D: float  # eV
+    # Trapping follows the diffusivity (k_0 = D0 / (lambda^2 * s * n), with lambda, s and n
+    # independent of the isotope): k_0 is multiplied by k_0_factor = D0 / D0_ref and E_k is
+    # shifted by E_k_shift = E_D - E_D_ref, relative to the table values of the reference isotope.
+    k_0_factor: float
+    E_k_shift: float
+    source: str  # where D0 and E_D come from
+
+
+def get_isotope_diffusion(material, isotopes=ISOTOPES) -> Dict[str, IsotopeDiffusion]:
+    """Diffusion parameters of each isotope in ``isotopes``.
+
+    - ``material.D_dataset_values`` (an htm dataset): isotopes in the dataset use
+      its values. ``material.D0_isotope`` names the isotope the trap k_0 / E_k refer to.
+    - otherwise ``material.D0`` / ``material.E_D`` belong to ``material.D0_isotope``.
+    - isotopes without a value are scaled from the closest-mass isotope that has
+      one, D0_i = D0 * sqrt(m_src / m_i) with the same E_D.
+    - neither set: legacy behaviour, every isotope uses ``material.D0`` and ``material.E_D``.
+    """
+    ref = getattr(material, "D0_isotope", None)
+    if ref is not None:
+        ref = str(ref).strip().upper()
+        if ref not in ISOTOPE_MASSES:
+            raise ValueError(
+                f"D0_isotope must be one of {tuple(ISOTOPE_MASSES)}, got {ref!r}"
+            )
+    dataset = getattr(material, "D_dataset_values", None)
+
+    if dataset:
+        if ref is None or ref not in dataset:
+            raise ValueError(
+                f"D0_isotope ({ref!r}) must be one of the isotopes in {material.D_dataset}: {tuple(dataset)}"
+            )
+        known = {
+            iso: (vals["D0"], vals["E_D"], f"dataset {material.D_dataset}")
+            for iso, vals in dataset.items()
+        }
+    elif ref is None:
+        return {
+            iso: IsotopeDiffusion(material.D0, material.E_D, 1.0, 0.0,
+                                  "materials table (same for all isotopes)")
+            for iso in isotopes
+        }
+    else:
+        known = {ref: (material.D0, material.E_D, "materials table")}
+
+    table = {}
+    for iso in ISOTOPES:
+        if iso in known:
+            table[iso] = known[iso]
+        else:
+            src = min(known, key=lambda s: abs(math.log(ISOTOPE_MASSES[s] / ISOTOPE_MASSES[iso])))
+            D0_src, E_D_src, _ = known[src]
+            table[iso] = (
+                D0_src * math.sqrt(ISOTOPE_MASSES[src] / ISOTOPE_MASSES[iso]),
+                E_D_src,
+                f"scaled from {src} with sqrt(m_{src}/m_{iso})",
+            )
+
+    D0_ref, E_D_ref, _ = table[ref]
+    return {
+        iso: IsotopeDiffusion(
+            D0=table[iso][0],
+            E_D=table[iso][1],
+            k_0_factor=table[iso][0] / D0_ref,
+            E_k_shift=table[iso][1] - E_D_ref,
+            source=table[iso][2],
+        )
+        for iso in isotopes
+    }
 
 
 def graded_vertices(L, h0, r):
@@ -125,7 +209,8 @@ def make_surface_concentration_time_function(
 
 def create_species_and_traps(
     material,
-    volume_subdomain: F.VolumeSubdomain1D
+    volume_subdomain: F.VolumeSubdomain1D,
+    isotopes: Tuple[str, ...] = ("D", "T"),
 ) -> Tuple[List[F.Species], List[F.Reaction]]:
     """
     Create FESTIM species, traps, and reactions based on material properties.
@@ -133,14 +218,14 @@ def create_species_and_traps(
     Args:
         material: Material object with trap information
         volume_subdomain: FESTIM volume subdomain for reactions
+        isotopes: hydrogen isotopes to model, a subset of ISOTOPES
         
     Returns:
-        Tuple of (species_list, implicit_species_list, reactions_list)
+        Tuple of (species_list, reactions_list)
     """
     # Mobile species
-    mobile_D = F.Species("D")
-    mobile_T = F.Species("T")
-    species_list = [mobile_D, mobile_T]
+    mobile = {iso: F.Species(iso) for iso in isotopes}
+    species_list = list(mobile.values())
     
     # Create trap species (one for each trap, each isotope)
     trap_list = []
@@ -149,6 +234,11 @@ def create_species_and_traps(
     mat_density = material.Mat_density  # atoms/m³
     print(f"\n=== DEBUG: Material '{material.name}' parameters ===")
     print(f"  Diffusion:  D0={material.D0:.4e} m²/s,  E_D={material.E_D:.4f} eV")
+    diffusion = get_isotope_diffusion(material, isotopes)
+    for iso, d in diffusion.items():
+        print(f"  Diffusion {iso}:  D0={d.D0:.4e} m²/s,  E_D={d.E_D:.4f} eV  [{d.source}]"
+              + (f"  (trapping k_0 x {d.k_0_factor:.4g}, E_k {d.E_k_shift:+.4g} eV)"
+                 if d.k_0_factor != 1.0 or d.E_k_shift != 0.0 else ""))
     _kr = getattr(material, 'K_R', None)
     _er = getattr(material, 'E_R', None)
     if _kr is not None:
@@ -166,22 +256,20 @@ def create_species_and_traps(
         # Debug output
         print(f"Trap {i}: Trap_density={trap_density} (from {trap_params.Trap_density} at.fr.), k_0={trap_params.k_0}, E_k={trap_params.E_k}, p_0={trap_params.p_0}, E_p={trap_params.E_p}")
 
-        # Create trapped species for D and T in this trap
-        trap_D = F.Species(f"trap{i}_D", mobile=False)
-        trap_T = F.Species(f"trap{i}_T", mobile=False)
-        species_list.extend([trap_D, trap_T])
+        # Create one trapped species per isotope in this trap
+        trapped = {iso: F.Species(f"trap{i}_{iso}", mobile=False) for iso in isotopes}
+        species_list.extend(trapped.values())
         
-        # Create implicit species (empty trap) - shared by both D and T
+        # Create implicit species (empty trap) - shared by all isotopes
         empty_trap = F.ImplicitSpecies(
             n=trap_density,
-            others=[trap_T, trap_D],
+            others=list(trapped.values()),
             name=f"empty_trap{i}",
         )
         
         trap_list.append({
             'index': i,
-            'trap_D': trap_D,
-            'trap_T': trap_T,
+            'trapped': trapped,
             'empty_trap': empty_trap,
             'params': trap_params,
         })
@@ -203,31 +291,19 @@ def create_species_and_traps(
         
         print(f"Trap {trap_idx} reactions: k_0={k_0}, E_k={E_k}, p_0={p_0}, E_p={E_p}")
         
-        # Reaction for D in this trap
-        reactions_list.append(
-            F.Reaction(
-                k_0=k_0,
-                E_k=E_k,
-                p_0=p_0,
-                E_p=E_p,
-                volume=volume_subdomain,
-                reactant=[mobile_D, trap_info['empty_trap']],
-                product=trap_info['trap_D'],
+        # One trapping reaction per isotope; k_0 and E_k follow the isotope's diffusivity
+        for iso in isotopes:
+            reactions_list.append(
+                F.Reaction(
+                    k_0=k_0 * diffusion[iso].k_0_factor,
+                    E_k=E_k + diffusion[iso].E_k_shift,
+                    p_0=p_0,
+                    E_p=E_p,
+                    volume=volume_subdomain,
+                    reactant=[mobile[iso], trap_info['empty_trap']],
+                    product=trap_info['trapped'][iso],
+                )
             )
-        )
-        
-        # Reaction for T in this trap
-        reactions_list.append(
-            F.Reaction(
-                k_0=k_0,
-                E_k=E_k,
-                p_0=p_0,
-                E_p=E_p,
-                volume=volume_subdomain,
-                reactant=[mobile_T, trap_info['empty_trap']],
-                product=trap_info['trap_T'],
-            )
-        )
     print("=== DEBUG: Reaction creation complete ===\n")
     
     return species_list, reactions_list
@@ -247,6 +323,8 @@ def make_dynamic_mb_model(
     exports: bool = True,
     profile_export: bool = True,  # Optional: Whether to export 1D concentration profiles
     milestones: list = None,  # Optional: Milestones for adaptive timestepping, also used as profile export times
+    hydrogen_ion_flux: Callable = None,  # Optional: adds protium (H) to the model, needs both H fluxes
+    hydrogen_atom_flux: Callable = None,
 ) -> Tuple[F.HydrogenTransportProblem, Dict[str, F.TotalVolume]]:
     """
     Create a FESTIM model dynamically based on bin properties.
@@ -264,10 +342,17 @@ def make_dynamic_mb_model(
         occurrences: Optional pre-computed flux occurrences with steady-state values
         exports: Whether to export detailed outputs
         profile_export: Whether to export 1D concentration profiles (default: True)
+        hydrogen_ion_flux: Protium ion flux function (part/m^2/s). With hydrogen_atom_flux,
+            adds the H species (mobile H and trapped trap{i}_H); without them only D and T are modelled.
+        hydrogen_atom_flux: Protium atom flux function (part/m^2/s)
         
     Returns:
         Tuple of (festim_model, quantities_dict)
     """
+    if (hydrogen_ion_flux is None) != (hydrogen_atom_flux is None):
+        raise ValueError("hydrogen_ion_flux and hydrogen_atom_flux must be given together")
+    isotopes = ISOTOPES if hydrogen_ion_flux is not None else ("D", "T")
+
     my_model = CustomProblem()
     
     # --- GET IMPLANTATION PARAMETERS FROM BIN ---
@@ -302,11 +387,11 @@ def make_dynamic_mb_model(
             return flux_func(t) * (1.0 - reflection_coeff)
         return reflected_flux
     
-    # Apply reflection to ion and atom fluxes
-    deuterium_ion_flux_reflected = apply_reflection(deuterium_ion_flux, ion_reflection)
-    tritium_ion_flux_reflected = apply_reflection(tritium_ion_flux, ion_reflection)
-    deuterium_atom_flux_reflected = apply_reflection(deuterium_atom_flux, atom_reflection)
-    tritium_atom_flux_reflected = apply_reflection(tritium_atom_flux, atom_reflection)
+    # Apply reflection to ion and atom fluxes (dicts keyed by isotope)
+    ion_fluxes = {"D": deuterium_ion_flux, "T": tritium_ion_flux, "H": hydrogen_ion_flux}
+    atom_fluxes = {"D": deuterium_atom_flux, "T": tritium_atom_flux, "H": hydrogen_atom_flux}
+    ion_flux_reflected = {iso: apply_reflection(ion_fluxes[iso], ion_reflection) for iso in isotopes}
+    atom_flux_reflected = {iso: apply_reflection(atom_fluxes[iso], atom_reflection) for iso in isotopes}
     
     # --- GEOMETRY AND MESH ---
     L = bin.thickness  # Domain length from bin
@@ -324,9 +409,16 @@ def make_dynamic_mb_model(
     material = bin.material
     print(f"\n=== FESTIM Material (Bin {bin.bin_number}) ===")
     print(f"  name={material.name}, D_0={material.D0:.4e} m²/s, E_D={material.E_D:.4f} eV")
+    diffusion = get_isotope_diffusion(material, isotopes)
+    if getattr(material, "D0_isotope", None) is None and not getattr(material, "D_dataset_values", None):
+        # legacy: a single diffusivity shared by all isotopes
+        festim_D_0, festim_E_D = material.D0, material.E_D
+    else:
+        festim_D_0 = {iso: diffusion[iso].D0 for iso in isotopes}
+        festim_E_D = {iso: diffusion[iso].E_D for iso in isotopes}
     festim_material = F.Material(
-        D_0=material.D0,
-        E_D=material.E_D,
+        D_0=festim_D_0,
+        E_D=festim_E_D,
         name=material.name,
     )
     
@@ -338,11 +430,11 @@ def make_dynamic_mb_model(
     
     # --- SPECIES, TRAPS, AND REACTIONS ---
     species_list, reactions_list = create_species_and_traps(
-        material, volume_subdomain
+        material, volume_subdomain, isotopes
     )
     my_model.species = species_list
     my_model.reactions = reactions_list
-    
+
     # --- TEMPERATURE ---
     my_model.temperature = temperature
     
@@ -352,57 +444,80 @@ def make_dynamic_mb_model(
     # This varies with time if different pulses have different flux values
     
     def get_weighted_implantation_ranges(t):
-        """Calculate weighted implantation ranges for D and T at time t
+        """Calculate weighted implantation ranges of each isotope at time t
         
         Returns:
-            Tuple of (weighted_range_d, weighted_range_t)
+            Dict {isotope: weighted implantation range}
         """
-        weighted_range_d = ion_range  # default fallback
-        weighted_range_t = ion_range  # default fallback
+        weighted_ranges = {iso: ion_range for iso in isotopes}  # default fallback
         
         if occurrences and len(occurrences) > 0:
             # Find the occurrence that contains time t
             for occurrence in occurrences:
                 if occurrence['start'] <= t < occurrence['end']:
-                    # Extract steady-state flux values for this pulse
-                    d_ion_flux_ss = occurrence['D_ion']
-                    d_atom_flux_ss = occurrence['D_atom']
-                    t_ion_flux_ss = occurrence['T_ion']
-                    t_atom_flux_ss = occurrence['T_atom']
-                    
-                    # Calculate weighted average range for deuterium
-                    d_total_flux = d_ion_flux_ss + d_atom_flux_ss
-                    if d_total_flux > 0:
-                        weighted_range_d = (d_atom_flux_ss * atom_range + d_ion_flux_ss * ion_range) / d_total_flux
-                    else:
-                        weighted_range_d = ion_range
-                    
-                    # Calculate weighted average range for tritium
-                    t_total_flux = t_ion_flux_ss + t_atom_flux_ss
-                    if t_total_flux > 0:
-                        weighted_range_t = (t_atom_flux_ss * atom_range + t_ion_flux_ss * ion_range) / t_total_flux
-                    else:
-                        weighted_range_t = ion_range
-                    
+                    for iso in isotopes:
+                        # Steady-state flux values of this pulse
+                        ion_flux_ss = occurrence.get(f"{iso}_ion", 0.0)
+                        atom_flux_ss = occurrence.get(f"{iso}_atom", 0.0)
+                        total_flux = ion_flux_ss + atom_flux_ss
+                        if total_flux > 0:
+                            weighted_ranges[iso] = (atom_flux_ss * atom_range + ion_flux_ss * ion_range) / total_flux
                     break
         
-        return weighted_range_d, weighted_range_t
+        return weighted_ranges
     
     # --- BOUNDARY CONDITIONS ---
-    # Total flux functions (using reflected fluxes)
-    def Gamma_D_total(t):
-        return deuterium_ion_flux_reflected(t) + deuterium_atom_flux_reflected(t)
+    # Total flux functions per isotope (using reflected fluxes)
+    def make_total_flux(iso):
+        def Gamma_total(t):
+            return ion_flux_reflected[iso](t) + atom_flux_reflected[iso](t)
+        return Gamma_total
 
-    def Gamma_T_total(t):
-        return tritium_ion_flux_reflected(t) + tritium_atom_flux_reflected(t)
+    Gamma_total = {iso: make_total_flux(iso) for iso in isotopes}
 
     # Get BC type from bin configuration
     bc_plasma_facing = bin.bin_configuration.bc_plasma_facing_surface
     bc_rear = bin.bin_configuration.bc_rear_surface
 
     # Get species objects once for use in all BC branches
-    mobile_D = next(s for s in my_model.species if s.name == "D")
-    mobile_T = next(s for s in my_model.species if s.name == "T")
+    mobile = {iso: next(s for s in my_model.species if s.name == iso) for iso in isotopes}
+
+    def make_implantation_sources(distribution_ion, distribution_atom):
+        """Gaussian volumetric ion and atom sources for every isotope."""
+        def make_source(flux, distribution, species):
+            return F.ParticleSource(
+                value=lambda x, t: flux(t) * distribution(x),
+                volume=volume_subdomain,
+                species=species,
+            )
+
+        sources = []
+        for iso in isotopes:
+            sources.append(make_source(ion_flux_reflected[iso], distribution_ion, mobile[iso]))
+            sources.append(make_source(atom_flux_reflected[iso], distribution_atom, mobile[iso]))
+        return sources
+
+    def make_surface_reactions(subdomain):
+        """Surface recombination BCs for every pair of isotopes (HH, HD, ..., TT).
+
+        Parameters are read from the material if available, otherwise defaults are used.
+        """
+        k_r0 = getattr(material, "K_R", 7.94e-17)
+        E_kr = getattr(material, "E_R", -2.0)
+        k_d0 = getattr(material, "k_d0", 0.0)
+        E_kd = getattr(material, "E_kd", 0.0)
+        return [
+            F.SurfaceReactionBC(
+                reactant=[mobile[iso_a], mobile[iso_b]],
+                gas_pressure=0,
+                k_r0=k_r0,
+                E_kr=E_kr,
+                k_d0=k_d0,
+                E_kd=E_kd,
+                subdomain=subdomain,
+            )
+            for iso_a, iso_b in combinations_with_replacement(isotopes, 2)
+        ]
 
     boundary_conditions = []
 
@@ -417,99 +532,43 @@ def make_dynamic_mb_model(
         distribution_ion = gaussian_implantation_ufl(ion_range, ion_width, thickness=L)
         distribution_atom = gaussian_implantation_ufl(atom_range, atom_width, thickness=L)
 
-        my_model.sources = [
-            F.ParticleSource(value=lambda x, t: deuterium_ion_flux_reflected(t) * distribution_ion(x), volume=volume_subdomain, species=mobile_D),
-            F.ParticleSource(value=lambda x, t: deuterium_atom_flux_reflected(t) * distribution_atom(x), volume=volume_subdomain, species=mobile_D),
-            F.ParticleSource(value=lambda x, t: tritium_ion_flux_reflected(t) * distribution_ion(x), volume=volume_subdomain, species=mobile_T),
-            F.ParticleSource(value=lambda x, t: tritium_atom_flux_reflected(t) * distribution_atom(x), volume=volume_subdomain, species=mobile_T),
-        ]
+        my_model.sources = make_implantation_sources(distribution_ion, distribution_atom)
 
         # --- Surface recombination (Robin-like) ---
-        # Read recombination parameters from material if available, otherwise use defaults
-        k_r0 = getattr(material, "K_R", 7.94e-17)
-        E_kr = getattr(material, "E_R", -2.0)
-        k_d0 = getattr(material, "k_d0", 0.0)
-        E_kd = getattr(material, "E_kd", 0.0)
-
-        surface_reaction_dd = F.SurfaceReactionBC(
-            reactant=[mobile_D, mobile_D],
-            gas_pressure=0,
-            k_r0=k_r0,
-            E_kr=E_kr,
-            k_d0=k_d0,
-            E_kd=E_kd,
-            subdomain=inlet,
-        )
-
-        surface_reaction_tt = F.SurfaceReactionBC(
-            reactant=[mobile_T, mobile_T],
-            gas_pressure=0,
-            k_r0=k_r0,
-            E_kr=E_kr,
-            k_d0=k_d0,
-            E_kd=E_kd,
-            subdomain=inlet,
-        )
-
-        surface_reaction_dt = F.SurfaceReactionBC(
-            reactant=[mobile_D, mobile_T],
-            gas_pressure=0,
-            k_r0=k_r0,
-            E_kr=E_kr,
-            k_d0=k_d0,
-            E_kd=E_kd,
-            subdomain=inlet,
-        )
-
-        # Add surface reactions to BCs (keep fixed concentration too to mirror legacy)
-        boundary_conditions.extend([
-            surface_reaction_dd, 
-            surface_reaction_dt, 
-            surface_reaction_tt
-        ])
+        boundary_conditions.extend(make_surface_reactions(inlet))
 
     elif bc_plasma_facing == "Dirichlet - 0 concentration + Implantation":
         # Volumetric implantation + zero Dirichlet at surface
         distribution_ion = gaussian_implantation_ufl(ion_range, ion_width, thickness=L)
         distribution_atom = gaussian_implantation_ufl(atom_range, atom_width, thickness=L)
         
-        my_model.sources = [
-            F.ParticleSource(value=lambda x, t: deuterium_ion_flux_reflected(t) * distribution_ion(x), volume=volume_subdomain, species=mobile_D),
-            F.ParticleSource(value=lambda x, t: deuterium_atom_flux_reflected(t) * distribution_atom(x), volume=volume_subdomain, species=mobile_D),
-            F.ParticleSource(value=lambda x, t: tritium_ion_flux_reflected(t) * distribution_ion(x), volume=volume_subdomain, species=mobile_T),
-            F.ParticleSource(value=lambda x, t: tritium_atom_flux_reflected(t) * distribution_atom(x), volume=volume_subdomain, species=mobile_T),
-        ]
+        my_model.sources = make_implantation_sources(distribution_ion, distribution_atom)
         boundary_conditions.extend([
-            F.FixedConcentrationBC(subdomain=inlet, value=0.0, species="D"),
-            F.FixedConcentrationBC(subdomain=inlet, value=0.0, species="T"),
+            F.FixedConcentrationBC(subdomain=inlet, value=0.0, species=iso)
+            for iso in isotopes
         ])
 
     elif bc_plasma_facing == "Dirichlet - Analyttical implantation approximation":
         # Use analytical surface concentration approximation (Dirichlet)
-        # Use separate weighted ranges for D and T based on their respective flux ratios
+        # Use separate weighted ranges and diffusivities for each isotope
         def Gamma_tot(t):
-            return float(Gamma_D_total(t)) + float(Gamma_T_total(t))
+            return sum(float(Gamma_total[iso](t)) for iso in isotopes)
         
         k_r0 = getattr(material, "K_R")
         e_r = getattr(material, "E_R", 0.0)
-        
 
-        def c_sD_time_dependent(t):
-            weighted_range_d, _ = get_weighted_implantation_ranges(t)
-            return make_surface_concentration_time_function(
-                temperature, Gamma_D_total, material.D0, material.E_D, weighted_range_d,
-                flux_tot_fun=Gamma_tot, Kr0=k_r0, E_Kr=e_r, surface_x=0.0
-            )(t)
-        
-        def c_sT_time_dependent(t):
-            _, weighted_range_t = get_weighted_implantation_ranges(t)
-            return make_surface_concentration_time_function(
-                temperature, Gamma_T_total, material.D0, material.E_D, weighted_range_t,
-                flux_tot_fun=Gamma_tot, Kr0=k_r0, E_Kr=e_r, surface_x=0.0
-            )(t)
+        def make_c_s_time_dependent(iso):
+            def c_s_time_dependent(t):
+                weighted_range = get_weighted_implantation_ranges(t)[iso]
+                return make_surface_concentration_time_function(
+                    temperature, Gamma_total[iso], diffusion[iso].D0, diffusion[iso].E_D, weighted_range,
+                    flux_tot_fun=Gamma_tot, Kr0=k_r0, E_Kr=e_r, surface_x=0.0
+                )(t)
+            return c_s_time_dependent
+
         boundary_conditions.extend([
-            F.FixedConcentrationBC(subdomain=inlet, value=c_sD_time_dependent, species="D"),
-            F.FixedConcentrationBC(subdomain=inlet, value=c_sT_time_dependent, species="T"),
+            F.FixedConcentrationBC(subdomain=inlet, value=make_c_s_time_dependent(iso), species=iso)
+            for iso in isotopes
         ])
 
     else:
@@ -518,8 +577,8 @@ def make_dynamic_mb_model(
     # --- Rear surface (outlet) BC choices ---
     if bc_rear == "Dirichlet - 0 concentration":
         boundary_conditions.extend([
-            F.FixedConcentrationBC(subdomain=outlet, value=0.0, species="D"),
-            F.FixedConcentrationBC(subdomain=outlet, value=0.0, species="T"),
+            F.FixedConcentrationBC(subdomain=outlet, value=0.0, species=iso)
+            for iso in isotopes
         ])
     elif bc_rear == "Neumann - no flux":
         # Explicit Neumann / no-flux at outlet
@@ -529,47 +588,7 @@ def make_dynamic_mb_model(
         ])
     elif bc_rear == "Robin - Surf. Rec.":
         # Explicit Surface Recombination at outlet (same parameters as inlet for simplicity)
-        # --- Surface recombination (Robin-like) ---
-        # Read recombination parameters from material if available, otherwise use defaults
-        k_r0 = getattr(material, "K_R", 7.94e-17)
-        E_kr = getattr(material, "E_R", -2.0)
-        k_d0 = getattr(material, "k_d0", 0.0)
-        E_kd = getattr(material, "E_kd", 0.0)
-
-        surface_reaction_dd = F.SurfaceReactionBC(
-            reactant=[mobile_D, mobile_D],
-            gas_pressure=0,
-            k_r0=k_r0,
-            E_kr=E_kr,
-            k_d0=k_d0,
-            E_kd=E_kd,
-            subdomain=outlet,
-        )
-
-        surface_reaction_tt = F.SurfaceReactionBC(
-            reactant=[mobile_T, mobile_T],
-            gas_pressure=0,
-            k_r0=k_r0,
-            E_kr=E_kr,
-            k_d0=k_d0,
-            E_kd=E_kd,
-            subdomain=outlet,
-        )
-
-        surface_reaction_dt = F.SurfaceReactionBC(
-            reactant=[mobile_D, mobile_T],
-            gas_pressure=0,
-            k_r0=k_r0,
-            E_kr=E_kr,
-            k_d0=k_d0,
-            E_kd=E_kd,
-            subdomain=outlet,
-        )
-        boundary_conditions.extend([
-            surface_reaction_dd, 
-            surface_reaction_dt, 
-            surface_reaction_tt
-        ])
+        boundary_conditions.extend(make_surface_reactions(outlet))
     else:
         raise ValueError(f"Unsupported rear BC: {bc_rear!r}")
 
@@ -748,11 +767,23 @@ def make_model_with_scenario(
     
     # Always compute occurrences for steady-state flux values (used for weighted implantation range)
     occurrences = compute_flux_values(scenario, plasma_data_handling, bin)
+
+    # Protium is only modelled if some pulse contains it
+    include_hydrogen = any(
+        getattr(pulse, "hydrogen_fraction", 0.0) > 0 for pulse in scenario.pulses
+    )
+    hydrogen_fluxes = {}
     
     # For implantation BCs, use UFL flux expressions (required for ParticleSource)
     if bc_plasma_facing in ("Robin - Surf. Rec. + Implantation", "Dirichlet - 0 concentration + Implantation"):
         # Use UFL flux expressions for ParticleSource compatibility
-        deuterium_ion_flux, deuterium_atom_flux, tritium_ion_flux, tritium_atom_flux = build_ufl_flux_expression(occurrences)
+        ufl_fluxes = build_ufl_flux_expression(occurrences, include_hydrogen=include_hydrogen)
+        deuterium_ion_flux, deuterium_atom_flux, tritium_ion_flux, tritium_atom_flux = ufl_fluxes[:4]
+        if include_hydrogen:
+            hydrogen_fluxes = {
+                "hydrogen_ion_flux": ufl_fluxes[4],
+                "hydrogen_atom_flux": ufl_fluxes[5],
+            }
     else:
         # For analytical Dirichlet BC (no volumetric sources), plain callables are fine
         deuterium_ion_flux = make_particle_flux_function(
@@ -786,6 +817,26 @@ def make_model_with_scenario(
             ion=False,
             tritium=True,
         )
+
+        if include_hydrogen:
+            hydrogen_fluxes = {
+                "hydrogen_ion_flux": make_particle_flux_function(
+                    scenario=scenario,
+                    plasma_data_handling=plasma_data_handling,
+                    bin=bin,
+                    ion=True,
+                    tritium=False,
+                    hydrogen=True,
+                ),
+                "hydrogen_atom_flux": make_particle_flux_function(
+                    scenario=scenario,
+                    plasma_data_handling=plasma_data_handling,
+                    bin=bin,
+                    ion=False,
+                    tritium=False,
+                    hydrogen=True,
+                ),
+            }
     
     # Create model
     output_folder = folder if folder is not None else f"results_bin_{bin.bin_number}"
@@ -803,6 +854,7 @@ def make_model_with_scenario(
         exports=exports,
         profile_export=profile_export,
         milestones=milestones,
+        **hydrogen_fluxes,
     )
 
 #Helper functions block to create temperature profiles and flux functions 
@@ -1106,6 +1158,7 @@ def make_particle_flux_function(
     bin,  # Accept any bin type (SubBin, DivBin, or CSVBin)
     ion: bool,
     tritium: bool,
+    hydrogen: bool = False,
 ) -> Callable[[float], float]:
     """Returns a function that calculates the particle flux based on time.
 
@@ -1115,6 +1168,8 @@ def make_particle_flux_function(
         bin: the bin/subbin to get the temperature function for
         ion: whether to get the ion flux
         tritium: whether to get the tritium flux
+        hydrogen: whether to get the protium flux (takes precedence over ``tritium``).
+            With neither, the deuterium flux is returned.
 
     Returns:
         a callable of t returning the **incident** particle flux in m^-2 s^-1
@@ -1140,11 +1195,15 @@ def make_particle_flux_function(
             ion=ion,
         )
 
-        # if tritium is requested, multiply by tritium fraction
-        if tritium:
-            value = incident_hydrogen_particle_flux * pulse.tritium_fraction
+        # split the incident flux between the isotopes
+        tritium_fraction = pulse.tritium_fraction
+        hydrogen_fraction = getattr(pulse, "hydrogen_fraction", 0.0)
+        if hydrogen:
+            value = incident_hydrogen_particle_flux * hydrogen_fraction
+        elif tritium:
+            value = incident_hydrogen_particle_flux * tritium_fraction
         else:
-            value = incident_hydrogen_particle_flux * (1 - pulse.tritium_fraction)
+            value = incident_hydrogen_particle_flux * (1 - tritium_fraction - hydrogen_fraction)
 
         return value
 
@@ -1155,7 +1214,7 @@ def compute_flux_values(scenario, plasma_data_handling, bin_):
     """
     Compute steady-state flux values for each pulse occurrence using get_particle_flux
     at the midpoint of the steady-state region.
-    Returns a list of dicts with D_ion, D_atom, T_ion, T_atom.
+    Returns a list of dicts with D_ion, D_atom, T_ion, T_atom, H_ion, H_atom.
     """
     occurrences = []
     current_time = 0.0
@@ -1174,11 +1233,16 @@ def compute_flux_values(scenario, plasma_data_handling, bin_):
             flux_ion = plasma_data_handling.get_particle_flux(pulse, bin_, t_rel, ion=True)
             flux_atom = plasma_data_handling.get_particle_flux(pulse, bin_, t_rel, ion=False)
 
-            # Apply tritium fraction
-            T_ion = flux_ion * pulse.tritium_fraction
-            D_ion = flux_ion * (1 - pulse.tritium_fraction)
-            T_atom = flux_atom * pulse.tritium_fraction
-            D_atom = flux_atom * (1 - pulse.tritium_fraction)
+            # Apply isotope fractions (D is what is left after T and H)
+            tritium_fraction = pulse.tritium_fraction
+            hydrogen_fraction = getattr(pulse, "hydrogen_fraction", 0.0)
+            deuterium_fraction = 1 - tritium_fraction - hydrogen_fraction
+            T_ion = flux_ion * tritium_fraction
+            D_ion = flux_ion * deuterium_fraction
+            H_ion = flux_ion * hydrogen_fraction
+            T_atom = flux_atom * tritium_fraction
+            D_atom = flux_atom * deuterium_fraction
+            H_atom = flux_atom * hydrogen_fraction
 
             occurrences.append({
                 'start': current_time,
@@ -1187,16 +1251,20 @@ def compute_flux_values(scenario, plasma_data_handling, bin_):
                 'D_ion': D_ion,
                 'D_atom': D_atom,
                 'T_ion': T_ion,
-                'T_atom': T_atom
+                'T_atom': T_atom,
+                'H_ion': H_ion,
+                'H_atom': H_atom,
             })
             current_time += pulse.total_duration
     return occurrences
 
 
-def build_ufl_flux_expression(occurrences, value_off=0.0):
+def build_ufl_flux_expression(occurrences, value_off=0.0, include_hydrogen=False):
     """
     Returns four functions:
     (D_ion_fn, D_atom_fn, T_ion_fn, T_atom_fn)
+    or, with ``include_hydrogen``, six:
+    (D_ion_fn, D_atom_fn, T_ion_fn, T_atom_fn, H_ion_fn, H_atom_fn)
     Each function accepts a UFL time variable `t` and returns the corresponding UFL expression.
     """
 
@@ -1257,10 +1325,8 @@ def build_ufl_flux_expression(occurrences, value_off=0.0):
             return expr
         return flux_builder
 
-    # Return four callable builders
-    return (
-        make_flux_fn('D_ion'),
-        make_flux_fn('D_atom'),
-        make_flux_fn('T_ion'),
-        make_flux_fn('T_atom'),
-    )
+    # Return the callable builders
+    flux_keys = ['D_ion', 'D_atom', 'T_ion', 'T_atom']
+    if include_hydrogen:
+        flux_keys += ['H_ion', 'H_atom']
+    return tuple(make_flux_fn(key) for key in flux_keys)
