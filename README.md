@@ -4,7 +4,7 @@ Hydrogen Inventory Simulations for PFCs (HISP) is a series of code that uses FES
 
 **This fork** reworks HISP to serve as the FESTIM orchestrator for [PFC-Tritium-Transport](https://github.com/iterorganization/PFC-Tritium-Transport) (PFC-TT): it receives bin objects, material properties, scenarios, and plasma data from PFC-TT and builds the corresponding FESTIM simulations. PFC-TT owns all physics definitions, inputs, and user control.
 
-That said, once the core PFC-TT classes are importable (by having a local clone and its conda environment), HISP can also be used independently of PFC-TT's workflow. The [`example/`](example/) folder demonstrates this: bins and scenarios are defined directly in Python and passed to HISP to build and solve a simulation.
+HISP can also be used outside PFC-TT's input-folder workflow: bins and scenarios can be defined directly in Python and passed to HISP to build and solve a simulation. The [HISP paper example](https://github.com/iterorganization/PFC-Tritium-Transport/tree/main/tutorials/hisp_paper_example) in PFC-TT does exactly that.
 
 For more advanced use cases — including flexible input handling, detailed physics control, or large parameter studies — users are encouraged to work directly with https://github.com/iterorganization/PFC-Tritium-Transport, which provides a more complete and streamlined way to set up and run simulations.
 
@@ -20,7 +20,7 @@ Custom temperature models (`temperature_models.py` in a PFC-TT input folder) are
 
 - [FESTIM](https://github.com/festim-dev/festim) 2.2 (with FEniCS-DOLFINx 0.10) — finite element solver for hydrogen transport
 - [h-transport-materials](https://github.com/RemDelaporteMathurin/h-transport-materials) >= 0.18.3
-- [PFC-Tritium-Transport](https://github.com/iterorganization/PFC-Tritium-Transport) — provides bins, materials, scenarios and plasma data. HISP does not import it: it works with any objects with the same attributes.
+- [PFC-Tritium-Transport](https://github.com/iterorganization/PFC-Tritium-Transport) — provides bins, materials, scenarios and plasma data. HISP does not import it: it works with any objects with the same attributes, so it needs no path to PFC-TT.
 
 ## How to Install
 
@@ -35,22 +35,18 @@ pip install --no-deps git+https://github.com/AdriaLlealS/hisp.git@main
 
 `environment.yml` in this repository is the same environment (named `hisp`). To develop HISP, install your clone in editable mode: `pip install --no-deps -e .`
 
-## Examples
+## Example
 
-The `example/` folder contains a working example based on the HISP paper ([Dunnell et al., 2026](https://arxiv.org/abs/2604.04751)), demonstrating a full simulation of deuterium and tritium retention in iter's first wall and divertor plasma-facing components.
-
-This example includes the results for a single bin under a specific scenario, along with a simple plotting script to visualise the outputs and the corresponding generated plot.
-
-See [`example/README.md`](example/README.md) for a full description of the example and instructions on how to run it (it needs `PFC_TT_PATH`, see below).
+The example of the HISP paper ([Dunnell et al., 2026](https://arxiv.org/abs/2604.04751)), a full simulation of deuterium and tritium retention in ITER's first wall and divertor plasma-facing components, is in PFC-Tritium-Transport: [`tutorials/hisp_paper_example`](https://github.com/iterorganization/PFC-Tritium-Transport/tree/main/tutorials/hisp_paper_example). It defines the bins and scenarios with PFC-TT's classes and runs one bin with HISP.
 
 ## Running Tests
 
-The tests use PFC-TT classes. With the conda environment active and `PFC_TT_PATH` pointing to your PFC-Tritium-Transport clone:
+The tests only need the conda environment (they use small stand-ins for PFC-TT's classes):
 ```bash
-conda env config vars set PFC_TT_PATH="/path/to/your/PFC-Tritium-Transport"   # once
 cd /path/to/hisp
 python -m pytest tests/ -v
 ```
+The tests of HISP with PFC-TT's own classes (fluxes and heat loads against PlasmaDataHandling, a model built from a real Bin) are in PFC-Tritium-Transport's `tests/`.
 
 ## Development History
 

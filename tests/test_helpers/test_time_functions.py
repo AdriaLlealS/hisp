@@ -1,19 +1,29 @@
 """Tests for hisp.time_functions and hisp.temperature.
 
-The time functions are checked against PFC-TT, which remains the reference:
-- particle and heat fluxes against PlasmaDataHandling.get_particle_flux / get_heat
-- the temperature against the previous numpy implementation (pulse lookup with
-  Scenario.get_pulse, heat flux from get_heat, material law)
-and their UFL version against their numpy version.
+The pulse shapes are checked against hand-computed values, the assembly of a
+scenario (rows, repeated pulses, isotope fractions, bake) with the fakes of
+conftest.py, and the UFL version of every function against its numpy version.
+The comparison with PFC-TT's own PlasmaDataHandling is in PFC-Tritium-Transport
+(tests/test_hisp_interface.py).
 """
 import numpy as np
 import pytest
 import ufl
 
-from hisp.temperature import calculate_temperature_W, make_temperature_function
+from tests.conftest import FakeBin, FakeMaterial, FakePlasmaData, FakePulse, FakeScenario
+from hisp.temperature import (
+    calculate_temperature_B,
+    calculate_temperature_SS,
+    calculate_temperature_W,
+    make_temperature_function,
+)
 from hisp.time_functions import (
+    Row,
     Shape,
+    _phase,
+    _UFLOps,
     classic_shape,
+    interp,
     make_heat_flux_function,
     make_implantation_range_function,
     make_particle_flux_function,
@@ -21,140 +31,53 @@ from hisp.time_functions import (
     surface_concentration,
 )
 
-pd = pytest.importorskip("pandas")
-scenario_module = pytest.importorskip("scenario", reason="needs PFC-TT on PFC_TT_PATH")
-pdh_module = pytest.importorskip("plasma_data_handling", reason="needs PFC-TT on PFC_TT_PATH")
-from plasma_data_handling.helpers import periodic_pulse_function  # noqa: E402
-
-Pulse, Scenario = scenario_module.Pulse, scenario_module.Scenario
-PlasmaDataHandling = pdh_module.PlasmaDataHandling
-
-
-class FakeMaterial:
-    name = "W"
-
-
-class FakeBin:
-    flux_id = 1
-    ion_scaling_factor = 0.8
-    atom_view_factor = 0.5
-    is_divertor = False
-    thickness = 6e-3
-    copper_thickness = 2e-3
-    cu_thickness = 2e-3
-    material = FakeMaterial()
-
-
-def _data(scale):
-    return pd.DataFrame(
-        {
-            "Bin_Index": [0, 1, 2],
-            "Flux_Ion": [1e20 * scale, 2e20 * scale, 3e20 * scale],
-            "Flux_Atom": [4e19 * scale, 5e19 * scale, 6e19 * scale],
-            "heat_total": [1e6 * scale, 2e6 * scale, 3e6 * scale],
-            "heat_ion": [1e5 * scale, 2e5 * scale, 3e5 * scale],
-        }
-    )
-
-
-@pytest.fixture
-def plasma_data_handling():
-    return PlasmaDataHandling(
-        pulse_type_to_data={"FP": _data(1.0), "FP_D": _data(0.5), "GDC": _data(0.01), "BAKE": _data(0.0)}
-    )
-
-
-def _scenario():
-    """All pulse definitions, repeated pulses, a bake and a Bake+GDC."""
-    return Scenario(
-        pulses=[
-            Pulse(pulse_type="FP", nb_pulses=5, ramp_up=400, steady_state=600, ramp_down=400, waiting=3600,
-                  tritium_fraction=0.5, heat_scaling=0.7, flux_scaling=0.9),
-            Pulse(pulse_type="FP_D", nb_pulses=3, pulse_def="steps", transition=[100, 50, 200],
-                  steady_STATE=[300, 400], fraction=[0.6, 1.0], waiting=1000, tritium_fraction=0.0),
-            Pulse(pulse_type="FP", nb_pulses=2, pulse_def="timing",
-                  timing_flux=[0.0, 300.0, 900.0, 1300.0], fraction_flux=[0.0, 1.0, 1.0, 0.0],
-                  timing_heat=[0.0, 200.0, 1000.0, 1300.0], fraction_heat=[0.0, 1.0, 1.0, 0.0],
-                  waiting=700, tritium_fraction=0.3, hydrogen_fraction=0.2),
-            Pulse(pulse_type="BAKE", nb_pulses=1, ramp_up=5000, steady_state=20000, ramp_down=4000,
-                  waiting=1000, tritium_fraction=0.0),
-            Pulse(pulse_type="Bake+GDC", nb_pulses=2, ramp_up=1000, steady_state=3000, ramp_down=1000,
-                  waiting=500, tritium_fraction=0.0, gdc_ramp_up=100, gdc_steady_state=2000,
-                  gdc_ramp_down=100),
-        ],
-        baking_temp=493.15,
-    )
-
-
-def _sample_times(scenario, n=4000, seed=0):
-    rng = np.random.default_rng(seed)
-    t_max = scenario.get_maximum_time()
-    times = list(rng.uniform(0, t_max, n))
-    # plus every breakpoint of every pulse (and just around it)
-    start = 0.0
-    for pulse in scenario.pulses:
-        for i in range(pulse.nb_pulses):
-            s = start + i * pulse.total_duration
-            for shape in (pulse_shape(pulse, "flux"), pulse_shape(pulse, "heat")):
-                for tb in shape.times:
-                    times += [s + tb - 1e-3, s + tb + 1e-3]
-        start += pulse.nb_pulses * pulse.total_duration
-    return [t for t in times if 0 <= t < t_max]
-
-
-def _reference_flux(scenario, pdh, bin, ion, isotope, t):
-    pulse = scenario.get_pulse(t)
-    t_rel = (t - scenario.get_time_start_current_pulse(t)) % pulse.total_duration
-    flux = pdh.get_particle_flux(pulse=pulse, bin=bin, t_rel=t_rel, ion=ion)
-    fraction = {
-        "T": pulse.tritium_fraction,
-        "H": pulse.hydrogen_fraction,
-        "D": 1 - pulse.tritium_fraction - pulse.hydrogen_fraction,
-    }[isotope]
-    return flux * fraction
-
-
-def _reference_heat(scenario, pdh, bin, t):
-    pulse = scenario.get_pulse(t)
-    if pulse.pulse_type in ("BAKE", "Bake+GDC"):
-        return 0.0
-    t_rel = (t - scenario.get_time_start_current_pulse(t)) % pulse.total_duration
-    return pdh.get_heat(pulse, bin, t_rel)
-
-
-def _reference_temperature(scenario, pdh, bin, coolant_temp, x, t):
-    """The previous hisp implementation (numpy, pulse looked up at every call)."""
-    pulse = scenario.get_pulse(t)
-    t_rel = (t - scenario.get_time_start_current_pulse(t)) % pulse.total_duration
-    if pulse.pulse_type in ("BAKE", "Bake+GDC"):
-        value, off = scenario.baking_temp, coolant_temp
-        if t_rel < pulse.ramp_up:
-            T = (value - off) / pulse.ramp_up * t_rel + off
-        elif t_rel < pulse.ramp_up + pulse.steady_state:
-            T = value
-        else:
-            T = max(value - (value - off) / pulse.ramp_down * (t_rel - pulse.ramp_up - pulse.steady_state), off)
-        return np.full_like(x, T)
-    heat = pdh.get_heat(pulse, bin, t_rel)
-    return calculate_temperature_W(x, heat, coolant_temp, bin.thickness, bin.copper_thickness)
-
-
 # --------------------------------------------------------------------------- shapes
 
 
-@pytest.mark.parametrize("quantity", ["flux", "heat"])
-@pytest.mark.parametrize("pulse_index", [0, 1, 2])
-def test_shapes_match_pfctt(quantity, pulse_index):
-    pulse = _scenario().pulses[pulse_index]
-    shape = pulse_shape(pulse, quantity)
-    for t_rel in np.linspace(0, pulse.total_duration, 2001)[:-1]:
-        expected = periodic_pulse_function(t_rel, pulse=pulse, quant=quantity, value=1.0, value_off=0)
-        assert shape(float(t_rel)) == pytest.approx(expected, abs=1e-12)
+def test_classic_shape_is_a_trapezoid():
+    shape = classic_shape(400, 600, 400)
+    for t_rel, expected in [(0, 0), (200, 0.5), (400, 1), (700, 1), (999.9, 1), (1200, 0.5), (1400, 0), (3000, 0)]:
+        assert shape(float(t_rel)) == pytest.approx(expected)
 
 
 def test_classic_shape_without_ramps_is_a_step():
     shape = classic_shape(0, 10, 0)
     assert shape(0.0) == 1.0 and shape(9.99) == 1.0 and shape(10.0) == 0.0
+
+
+def test_steps_shape():
+    pulse = FakePulse(pulse_def="steps", transition=[100, 50, 200], steady_STATE=[300, 400], fraction=[0.6, 1.0])
+    shape = pulse_shape(pulse, "flux")
+    for t_rel, expected in [(0, 0), (50, 0.3), (250, 0.6), (425, 0.8), (600, 1), (950, 0.5), (1050, 0), (1100, 0)]:
+        assert shape(float(t_rel)) == pytest.approx(expected)
+
+
+def test_timing_shape_includes_both_ends():
+    pulse = FakePulse(
+        pulse_def="timing",
+        timing_flux=[0.0, 300.0, 900.0, 1300.0], fraction_flux=[0.2, 1.0, 1.0, 0.5],
+        timing_heat=[0.0, 1300.0], fraction_heat=[1.0, 1.0],
+    )
+    flux = pulse_shape(pulse, "flux")
+    for t_rel, expected in [(0, 0.2), (150, 0.6), (600, 1), (1100, 0.75), (1300, 0.5), (1300.1, 0)]:
+        assert flux(float(t_rel)) == pytest.approx(expected)
+    assert pulse_shape(pulse, "heat")(650.0) == pytest.approx(1.0)
+
+
+def test_bake_shape_is_classic_whatever_the_pulse_definition():
+    pulse = FakePulse(pulse_type="BAKE", ramp_up=100, steady_state=200, ramp_down=100, pulse_def="steps",
+                      transition=[1, 1], steady_STATE=[1], fraction=[0.5])
+    assert pulse_shape(pulse, "bake")(50.0) == pytest.approx(0.5)
+    assert pulse_shape(pulse, "bake")(250.0) == pytest.approx(1.0)
+
+
+def test_bake_gdc_flux_follows_the_gdc_sub_pulse():
+    pulse = FakePulse(pulse_type="Bake+GDC", ramp_up=1000, steady_state=3000, ramp_down=1000,
+                      gdc_ramp_up=100, gdc_steady_state=2000, gdc_ramp_down=100)
+    flux = pulse_shape(pulse, "flux")
+    assert flux(50.0) == pytest.approx(0.5) and flux(1000.0) == 1.0 and flux(2300.0) == 0.0
+    with pytest.raises(ValueError, match="gdc_ramp_up"):
+        pulse_shape(FakePulse(pulse_type="Bake+GDC"), "flux")
 
 
 def test_reference_time_is_inside_the_largest_segment():
@@ -163,40 +86,85 @@ def test_reference_time_is_inside_the_largest_segment():
     assert Shape(times=(0.0, 1.0), values=(0.0, 0.0)).reference_time() is None
 
 
-# --------------------------------------------------------------------------- vs PFC-TT
+def test_interp_is_np_interp():
+    xp, fp = [3.5e5, 0.0, 1e6], [523.15, 343.0, 700.0]
+    for x in [-1.0, 0.0, 1e5, 3.5e5, 6e5, 1e6, 2e6]:
+        assert interp(x, xp, fp) == pytest.approx(np.interp(x, sorted(xp), [343.0, 523.15, 700.0]))
 
 
-@pytest.mark.parametrize("ion", [True, False])
-@pytest.mark.parametrize("isotope", ["D", "T", "H"])
-def test_particle_flux_matches_pfctt(plasma_data_handling, ion, isotope):
+# --------------------------------------------------------------------------- scenario functions
+
+FP = FakePulse(pulse_type="FP", nb_pulses=3, tritium_fraction=0.3, hydrogen_fraction=0.2)  # period 5000 s
+TIMED = FakePulse(pulse_type="FP_D", nb_pulses=2, pulse_def="timing", waiting=700, tritium_fraction=0.0,
+                  timing_flux=[0.0, 300.0, 900.0, 1300.0], fraction_flux=[0.0, 1.0, 1.0, 0.0],
+                  timing_heat=[0.0, 200.0, 1000.0, 1300.0], fraction_heat=[0.0, 1.0, 1.0, 0.0])  # period 2000 s
+BAKE = FakePulse(pulse_type="BAKE", ramp_up=5000, steady_state=20000, ramp_down=4000, waiting=1000, tritium_fraction=0.0)
+T_TIMED = 3 * 5000.0  # start of the timing row
+T_BAKE = T_TIMED + 2 * 2000.0  # start of the bake
+
+
+def _scenario():
+    return FakeScenario([FP, TIMED, BAKE], baking_temp=493.15)
+
+
+def _plasma_data():
+    return FakePlasmaData(
+        ion={"FP": 1e20, "FP_D": 4e19},
+        atom={"FP": 1e19, "FP_D": 2e18},
+        heat={"FP": 1e6, "FP_D": 5e5},
+    )
+
+
+@pytest.mark.parametrize("isotope, fraction", [("D", 0.5), ("T", 0.3), ("H", 0.2)])
+def test_particle_flux_over_the_scenario(isotope, fraction):
+    flux = make_particle_flux_function(_scenario(), _plasma_data(), FakeBin(), ion=True, isotope=isotope)
+    expected = {
+        200.0: 0.5 * 1e20 * fraction,  # pulse 1, middle of the ramp up
+        5000.0 + 700.0: 1e20 * fraction,  # pulse 2, steady state
+        10000.0 + 1200.0: 0.5 * 1e20 * fraction,  # pulse 3, middle of the ramp down
+        10000.0 + 3000.0: 0.0,  # pulse 3, waiting
+        T_TIMED + 2000.0 + 150.0: 0.5 * 4e19 * (1.0 if isotope == "D" else 0.0),  # timing row, 2nd pulse
+        T_BAKE + 10000.0: 0.0,  # bake
+    }
+    for t, value in expected.items():
+        assert float(flux(t)) == pytest.approx(value), t
+    atom = make_particle_flux_function(_scenario(), _plasma_data(), FakeBin(), ion=False, isotope=isotope)
+    assert float(atom(5700.0)) == pytest.approx(1e19 * fraction)
+
+
+def test_heat_flux_over_the_scenario():
+    heat = make_heat_flux_function(_scenario(), _plasma_data(), FakeBin())
+    assert float(heat(5000.0 + 700.0)) == pytest.approx(1e6)
+    assert float(heat(T_TIMED + 100.0)) == pytest.approx(0.5 * 5e5)
+    assert float(heat(T_BAKE + 10000.0)) == 0.0
+
+
+def test_temperature_follows_the_material_law_and_the_bake():
     scenario, bin = _scenario(), FakeBin()
-    flux = make_particle_flux_function(scenario, plasma_data_handling, bin, ion=ion, isotope=isotope)
-    times = _sample_times(scenario)
-    expected = np.array([_reference_flux(scenario, plasma_data_handling, bin, ion, isotope, t) for t in times])
-    values = np.array([float(flux(t)) for t in times])
-    # relative to the peak: at the end of a ramp the flux itself is close to 0
-    assert np.allclose(values, expected, rtol=1e-12, atol=1e-12 * np.abs(expected).max())
+    T = make_temperature_function(scenario, _plasma_data(), bin, coolant_temp=343.0)
+    x = np.linspace(0, bin.thickness, 4)
+    expected_steady = calculate_temperature_W(x, 1e6, 343.0, bin.thickness, bin.copper_thickness)
+    assert np.allclose(T(np.array([x]), 5000.0 + 700.0), expected_steady)
+    assert np.allclose(T(np.array([x]), 10000.0 + 3000.0), 343.0)  # waiting: no heat flux
+    assert np.allclose(T(np.array([x]), T_BAKE + 2500.0), (343.0 + 493.15) / 2)  # middle of the bake ramp
+    assert np.allclose(T(np.array([x]), T_BAKE + 10000.0), 493.15)
 
 
-def test_heat_flux_matches_pfctt(plasma_data_handling):
-    scenario, bin = _scenario(), FakeBin()
-    heat = make_heat_flux_function(scenario, plasma_data_handling, bin)
-    times = _sample_times(scenario)
-    expected = np.array([_reference_heat(scenario, plasma_data_handling, bin, t) for t in times])
-    values = np.array([float(heat(t)) for t in times])
-    assert np.allclose(values, expected, rtol=1e-12, atol=1e-12 * np.abs(expected).max())
+@pytest.mark.parametrize(
+    "material, law",
+    [
+        ("SS", lambda x, q, bin: calculate_temperature_SS(x, q, 343.0, bin.thickness)),
+        ("B", lambda x, q, bin: calculate_temperature_B(q, 343.0) + 0 * x),
+    ],
+)
+def test_other_built_in_materials(material, law):
+    bin = FakeBin(material=FakeMaterial(name=material))
+    T = make_temperature_function(_scenario(), _plasma_data(), bin, coolant_temp=343.0)
+    x = np.linspace(0, bin.thickness, 4)
+    assert np.allclose(T(np.array([x]), 5700.0), law(x, 1e6, bin))
 
 
-def test_temperature_matches_previous_implementation(plasma_data_handling):
-    scenario, bin = _scenario(), FakeBin()
-    T = make_temperature_function(scenario, plasma_data_handling, bin, coolant_temp=343.0)
-    x = np.linspace(0, bin.thickness, 5)
-    for t in _sample_times(scenario, n=1500):
-        expected = _reference_temperature(scenario, plasma_data_handling, bin, 343.0, x, t)
-        assert np.allclose(T(np.array([x]), t), expected, rtol=1e-12, atol=1e-9), t
-
-
-def test_custom_temperature_model_gets_the_documented_arguments(plasma_data_handling):
+def test_custom_temperature_model_gets_the_documented_arguments():
     scenario, bin = _scenario(), FakeBin()
     seen = {}
 
@@ -204,45 +172,33 @@ def test_custom_temperature_model_gets_the_documented_arguments(plasma_data_hand
         seen.update(heat_flux=heat_flux, heat_flux_peak=heat_flux_peak, t=t, t_abs=t_abs, pulse=pulse)
         return coolant_temp + 1e-4 * heat_flux + 0 * x
 
-    T = make_temperature_function(scenario, plasma_data_handling, bin, 343.0, {"w": model})
-    t = 2 * 5000.0 + 700.0  # third FP pulse, steady state
-    value = T(np.array([[0.0]]), t)
-    pulse = scenario.pulses[0]
-    heat = plasma_data_handling.get_heat(pulse, bin, 700.0)
-    assert value[0] == pytest.approx(343.0 + 1e-4 * heat)
-    assert seen["pulse"] is pulse
-    assert seen["t_abs"] == t and seen["t"] == pytest.approx(700.0)
-    assert seen["heat_flux_peak"] == pytest.approx(plasma_data_handling.get_heat(pulse, bin, 700.0))
+    T = make_temperature_function(scenario, _plasma_data(), bin, 343.0, {"w": model})
+    t = 10000.0 + 200.0  # third FP pulse, middle of the ramp up
+    assert T(np.array([[0.0]]), t)[0] == pytest.approx(343.0 + 1e-4 * 0.5e6)
+    assert seen["pulse"] is FP
+    assert seen["t_abs"] == t and seen["t"] == pytest.approx(200.0)
+    assert seen["heat_flux_peak"] == pytest.approx(1e6)
 
 
-def test_numpy_only_custom_model_gets_a_clear_error(plasma_data_handling):
-    scenario, bin = _scenario(), FakeBin()
-
+def test_numpy_only_custom_model_gets_a_clear_error():
     def model(x, heat_flux, coolant_temp):
         return np.full_like(x, coolant_temp) + np.sqrt(heat_flux)
 
-    T = make_temperature_function(scenario, plasma_data_handling, bin, 343.0, {"W": model})
+    T = make_temperature_function(_scenario(), _plasma_data(), FakeBin(), 343.0, {"W": model})
     mesh = _unit_mesh()
     with pytest.raises(TypeError, match="ufl functions"):
         T(ufl.SpatialCoordinate(mesh), _time_constant(mesh))
 
 
-def test_unsupported_material_raises(plasma_data_handling):
-    bin = FakeBin()
-    bin.material = type("M", (), {"name": "Be"})()
+def test_unsupported_material_raises():
     with pytest.raises(ValueError, match="temperature_models.py"):
-        make_temperature_function(_scenario(), plasma_data_handling, bin, 343.0)
+        make_temperature_function(_scenario(), _plasma_data(), FakeBin(material=FakeMaterial(name="Be")), 343.0)
 
 
-def test_implantation_range_weights_ion_and_atom_fluxes(plasma_data_handling):
-    scenario, bin = _scenario(), FakeBin()
-    R = make_implantation_range_function(scenario, plasma_data_handling, bin, "D", 3e-9, 1e-9)
-    ion = 2e20 * 0.8 * 0.9
-    atom = 5e19 * 0.5 * 0.9
-    assert float(R(100.0)) == pytest.approx((ion * 3e-9 + atom * 1e-9) / (ion + atom))
-    # the bake has no flux: ion range
-    t_bake = 5 * 5000.0 + 3 * 2050.0 + 2 * 2000.0 + 10.0
-    assert float(R(t_bake)) == pytest.approx(3e-9)
+def test_implantation_range_weights_ion_and_atom_fluxes():
+    R = make_implantation_range_function(_scenario(), _plasma_data(), FakeBin(), "D", 3e-9, 1e-9)
+    assert float(R(100.0)) == pytest.approx((1e20 * 3e-9 + 1e19 * 1e-9) / (1e20 + 1e19))
+    assert float(R(T_BAKE + 10.0)) == pytest.approx(3e-9)  # no flux: ion range
 
 
 # --------------------------------------------------------------------------- UFL = numpy
@@ -280,11 +236,16 @@ def _evaluate_ufl(builder, times):
     return V.tabulate_dof_coordinates()[:, 0], np.array(values)
 
 
-def test_ufl_flux_and_temperature_equal_numpy(plasma_data_handling):
+def _sample_times(n=300, seed=0):
+    t_max = _scenario().get_maximum_time()
+    return list(np.random.default_rng(seed).uniform(0, t_max, n)) + [200.0, 5700.0, T_TIMED + 150.0, T_BAKE + 2500.0]
+
+
+def test_ufl_flux_and_temperature_equal_numpy():
     scenario, bin = _scenario(), FakeBin()
-    flux = make_particle_flux_function(scenario, plasma_data_handling, bin, ion=True, isotope="D")
-    T = make_temperature_function(scenario, plasma_data_handling, bin, coolant_temp=343.0)
-    times = _sample_times(scenario, n=300)
+    flux = make_particle_flux_function(scenario, _plasma_data(), bin, ion=True, isotope="D")
+    T = make_temperature_function(scenario, _plasma_data(), bin, coolant_temp=343.0)
+    times = _sample_times()
 
     _, flux_ufl = _evaluate_ufl(lambda x, t: flux(t), times)
     assert np.allclose(flux_ufl[:, 0], [float(flux(t)) for t in times], rtol=1e-12, atol=1e-6)
@@ -294,10 +255,15 @@ def test_ufl_flux_and_temperature_equal_numpy(plasma_data_handling):
         assert np.allclose(T_ufl[k], T(np.array([coords * bin.thickness]), t), rtol=1e-12)
 
 
+def test_ufl_interp_equals_numpy():
+    xp, fp = [0.0, 3.5e5, 1e6], [343.0, 523.15, 700.0]
+    times = [0.0, 1e5, 3.5e5, 6e5, 1e6, 2e6]
+    _, values = _evaluate_ufl(lambda x, t: interp(t, xp, fp), times)
+    assert np.allclose(values[:, 0], np.interp(times, xp, fp))
+
+
 def test_ufl_phase_of_many_pulses_is_exact():
     """The binary decomposition gives t mod period for any number of pulses."""
-    from hisp.time_functions import Row, _phase, _UFLOps
-
     row = Row(pulse=None, start=0.0, period=5000.0, nb_pulses=1000)
     times = [0.0, 1.0, 4999.0, 5000.0, 5001.0, 123456.0, 999 * 5000.0 + 17.0, 4_999_999.0]
     _, values = _evaluate_ufl(lambda x, t: _phase(t, row, _UFLOps), times)

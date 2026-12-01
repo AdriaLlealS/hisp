@@ -5,14 +5,11 @@ options produces the correct FESTIM BC objects (FixedConcentrationBC,
 SurfaceReactionBC) with correct parameters on the correct surfaces.
 """
 import pytest
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import numpy as np
 import festim as F
 from hisp.festim_models.new_mb_model import make_dynamic_mb_model
-from conftest import FakeBin, FakeBinConfig, FakeMaterial, FakeTrap
+from tests.conftest import FakeBin, FakeBinConfig, FakeMaterial, FakeTrap
 
 
 def _build_model(bc_plasma_facing, bc_rear, material=None):

@@ -1,22 +1,16 @@
 """
 Shared test fixtures for the HISP test suite.
 
-Defines lightweight fake dataclasses that mimic the PFC-TT interface
-without importing from it.
+HISP works with any objects that have the attributes of PFC-TT's Bin, Material,
+Pulse, Scenario and PlasmaDataHandling. The tests use the small fakes below, so
+they do not need PFC-Tritium-Transport. The tests of HISP against PFC-TT's own
+classes live in PFC-Tritium-Transport (tests/test_hisp_interface.py).
 """
-import os
-import sys
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 import numpy as np
 import pytest
-
-# PFC-Tritium-Transport (scenario, plasma data, bins, materials) for the tests that use it
-_pfc_tt_path = os.environ.get("PFC_TT_PATH") or os.environ.get("HISP_PFC_TT_PATH")
-if _pfc_tt_path and str(Path(_pfc_tt_path).resolve()) not in sys.path:
-    sys.path.insert(0, str(Path(_pfc_tt_path).resolve()))
 
 
 # ===========================================================================
@@ -74,6 +68,91 @@ class FakeBin:
         'ion': {'implantation_range': 3e-9, 'width': 1e-9, 'reflection_coefficient': 0.0},
         'atom': {'implantation_range': 3e-9, 'width': 1e-9, 'reflection_coefficient': 0.0},
     })
+
+
+@dataclass
+class FakePulse:
+    """Mimics PFC-TT's Pulse (classic, steps or timing definition)."""
+    pulse_type: str = "FP"
+    nb_pulses: int = 1
+    ramp_up: float = 400.0
+    steady_state: float = 600.0
+    ramp_down: float = 400.0
+    waiting: float = 3600.0
+    tritium_fraction: float = 0.5
+    hydrogen_fraction: float = 0.0
+    pulse_def: str = "classic"
+    transition: List[float] = field(default_factory=list)
+    steady_STATE: List[float] = field(default_factory=list)
+    fraction: List[float] = field(default_factory=list)
+    timing_flux: List[float] = field(default_factory=list)
+    fraction_flux: List[float] = field(default_factory=list)
+    timing_heat: List[float] = field(default_factory=list)
+    fraction_heat: List[float] = field(default_factory=list)
+    gdc_ramp_up: Optional[float] = None
+    gdc_steady_state: Optional[float] = None
+    gdc_ramp_down: Optional[float] = None
+
+    @property
+    def total_duration(self) -> float:
+        if self.pulse_def == "steps":
+            return sum(self.transition) + sum(self.steady_STATE) + self.waiting
+        if self.pulse_def == "timing":
+            return max(
+                self.timing_flux[-1] - self.timing_flux[0], self.timing_heat[-1] - self.timing_heat[0]
+            ) + self.waiting
+        return self.ramp_up + self.steady_state + self.ramp_down + self.waiting
+
+    @property
+    def duration_no_waiting(self) -> float:
+        return self.total_duration - self.waiting
+
+
+class FakeScenario:
+    """Mimics PFC-TT's Scenario: rows of pulses, each repeated nb_pulses times."""
+
+    def __init__(self, pulses, baking_temp=None):
+        self.pulses = pulses
+        self.baking_temp = baking_temp
+
+    def get_maximum_time(self):
+        return sum(p.nb_pulses * p.total_duration for p in self.pulses)
+
+    def _row(self, t):
+        start = 0.0
+        for i, p in enumerate(self.pulses):
+            if t < start + p.nb_pulses * p.total_duration:
+                return i, start
+            start += p.nb_pulses * p.total_duration
+        return len(self.pulses) - 1, start - self.pulses[-1].nb_pulses * self.pulses[-1].total_duration
+
+    def get_pulse(self, t):
+        return self.pulses[self._row(t)[0]]
+
+    def get_time_start_current_pulse(self, t):
+        return self._row(t)[1]
+
+
+class FakePlasmaData:
+    """Mimics PFC-TT's PlasmaDataHandling: an amplitude per pulse type times the pulse shape.
+
+    Args:
+        ion, atom, heat: {pulse_type: amplitude} (missing types give 0)
+    """
+
+    def __init__(self, ion=None, atom=None, heat=None):
+        self.ion, self.atom, self.heat = ion or {}, atom or {}, heat or {}
+
+    def get_particle_flux(self, pulse, bin, t_rel, ion=True):
+        from hisp.time_functions import pulse_shape
+
+        amplitude = (self.ion if ion else self.atom).get(pulse.pulse_type, 0.0)
+        return amplitude * float(pulse_shape(pulse, "flux")(float(t_rel)))
+
+    def get_heat(self, pulse, bin, t_rel):
+        from hisp.time_functions import pulse_shape
+
+        return self.heat.get(pulse.pulse_type, 0.0) * float(pulse_shape(pulse, "heat")(float(t_rel)))
 
 
 # ===========================================================================

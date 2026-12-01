@@ -5,14 +5,11 @@ and SurfaceFlux export objects for all species, and that VTX/profile
 exports are toggled correctly by the exports/profile_export flags.
 """
 import pytest
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import numpy as np
 import festim as F
 from hisp.festim_models.new_mb_model import make_dynamic_mb_model
-from conftest import FakeBin, FakeBinConfig, FakeMaterial
+from tests.conftest import FakeBin, FakeBinConfig, FakeMaterial
 
 
 def _build_model(profile_export=True, exports=True):
