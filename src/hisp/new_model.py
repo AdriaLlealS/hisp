@@ -11,10 +11,13 @@ from hisp.festim_models.new_mb_model import make_model_with_scenario
 # Adaptive time stepping: the step grows when Newton needs fewer than
 # TARGET_NB_ITERATIONS iterations and is cut back when it needs more. With FESTIM 2.2
 # (PETSc SNES) Newton takes about one iteration more per step than with FESTIM 2.0b2
-# (dolfinx 0.9 Newton solver); 5 gives the time steps that 4 gave before.
+# (dolfinx 0.9 Newton solver), so 4 gives ~25 % more steps than before. Do not raise
+# it to 5: the larger steps let the trapping fronts of high-flux bins become unstable
+# (trapped concentrations far above the trap density, divertor bin of the
+# analytical_benchmark case).
 GROWTH_FACTOR = 1.1
 CUTBACK_FACTOR = 0.3
-TARGET_NB_ITERATIONS = 5
+TARGET_NB_ITERATIONS = 4
 # Milestones are hit when within this relative tolerance (1e-4 s at t = 1e6 s)
 MILESTONE_TOLERANCE = 1e-10
 # A step whose Newton solve fails is retried with a smaller step this many times
