@@ -21,6 +21,16 @@ MILESTONE_TOLERANCE = 1e-10
 MAX_STEP_RETRIES = 10
 
 
+def _reset_solver_after_failure(problem):
+    """Clean up after a failed solve before it is retried.
+
+    A Newton failure raised inside PETSc's residual callback leaves the solver's vectors locked for read-only
+    access, and the next solve then fails at once ("Vector ... was locked for read-only access", PETSc error 73).
+    A new solver (same form, boundary conditions and settings) has new vectors.
+    """
+    problem.create_solver()
+
+
 def retry_failed_steps(problem, cutback=CUTBACK_FACTOR, max_retries=MAX_STEP_RETRIES):
     """Make ``problem`` retry a time step with a smaller step when Newton fails.
 
@@ -39,6 +49,7 @@ def retry_failed_steps(problem, cutback=CUTBACK_FACTOR, max_retries=MAX_STEP_RET
             except (PETSc.Error, AssertionError):
                 if retry == max_retries:
                     raise
+                _reset_solver_after_failure(problem)
                 problem.t.value = t
                 problem.u.x.array[:] = problem.u_n.x.array
                 problem.dt.value = dt * cutback
