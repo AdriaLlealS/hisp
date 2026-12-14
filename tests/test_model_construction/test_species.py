@@ -251,3 +251,22 @@ class TestHydrogenSurfaceRecombination:
         pairs = {tuple(sorted(r.name for r in bc.reactant)) for bc in reactions}
         assert pairs == {("H", "H"), ("D", "H"), ("H", "T"), ("D", "D"), ("D", "T"), ("T", "T")}
         assert len(model.sources) == 6  # ion + atom for H, D, T
+
+    def test_mixture_recombines_like_one_isotope(self, fake_bin, T_fn, flux_fn):
+        """Mixed pairs get 2 K_R, so the atom flux is 2 K_R (c_H + c_D + c_T)^2, as for a
+        single isotope at the same total concentration."""
+        fake_bin.bin_configuration.bc_plasma_facing_surface = "Robin - Surf. Rec. + Implantation"
+        model, _ = _build_with_hydrogen(fake_bin, T_fn, flux_fn)
+        reactions = [bc for bc in model.boundary_conditions if isinstance(bc, F.SurfaceReactionBC)]
+        K_R = next(bc.k_r0 for bc in reactions if bc.reactant[0].name == bc.reactant[1].name)
+        c = {"H": 0.2, "D": 0.5, "T": 0.3}
+        # SurfaceReactionBC([a, b]) removes k_r c_a c_b atoms of a and of b (2 k_r c_a^2 if a == b)
+        atoms = {iso: 0.0 for iso in c}
+        for bc in reactions:
+            a, b = (r.name for r in bc.reactant)
+            atoms[a] += bc.k_r0 * c[a] * c[b]
+            atoms[b] += bc.k_r0 * c[a] * c[b]
+        c_total = sum(c.values())
+        for iso in c:
+            assert atoms[iso] == pytest.approx(2 * K_R * c[iso] * c_total)
+        assert sum(atoms.values()) == pytest.approx(2 * K_R * c_total**2)

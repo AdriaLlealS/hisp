@@ -132,9 +132,11 @@ class TestRearBC:
         assert ("T", "T") in reactant_pairs
         assert ("D", "T") in reactant_pairs
 
-        # Verify k_r0 and E_kr read from material
+        # k_r0 and E_kr from the material: K_R for DD and TT, 2 K_R for DT (molecule flux
+        # K_R c^2 with c = c_D + c_T)
         for bc in srbc:
-            assert bc.k_r0 == 1.5e-16
+            a, b = (r.name for r in bc.reactant)
+            assert bc.k_r0 == pytest.approx(1.5e-16 if a == b else 2 * 1.5e-16)
             assert bc.E_kr == -1.8
 
     def test_robin_surf_rec_rear_defaults(self):
@@ -150,7 +152,8 @@ class TestRearBC:
         )
         srbc = [bc for bc in model.boundary_conditions if isinstance(bc, F.SurfaceReactionBC)]
         for bc in srbc:
-            assert bc.k_r0 == 7.94e-17
+            a, b = (r.name for r in bc.reactant)
+            assert bc.k_r0 == pytest.approx(7.94e-17 if a == b else 2 * 7.94e-17)
             assert bc.E_kr == -2.0
 
     def test_unsupported_rear_raises(self):

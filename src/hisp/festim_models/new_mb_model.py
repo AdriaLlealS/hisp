@@ -348,14 +348,21 @@ def make_dynamic_mb_model(
         return sources
 
     def surface_reactions(subdomain):
-        """Recombination of every pair of isotopes (HH, HD, ..., TT) on ``subdomain``."""
+        """Recombination of every pair of isotopes (HH, HD, ..., TT) on ``subdomain``.
+
+        The molecule flux is K_R c^2, with c the sum of the mobile isotopes. FESTIM's
+        SurfaceReactionBC([A, A]) removes 2 k_r c_A^2 atoms of A, and [A, B] removes
+        k_r c_A c_B atoms of A and of B, so mixed pairs get k_r = 2 K_R: isotope i then
+        leaves at 2 K_R c_i c, and a mixture recombines like a single isotope at the same
+        total concentration. (No dissociation: gas_pressure = 0.)
+        """
         k_r0 = getattr(material, "K_R", 7.94e-17)
         E_kr = getattr(material, "E_R", -2.0)
         return [
             F.SurfaceReactionBC(
                 reactant=[mobile[a], mobile[b]],
                 gas_pressure=0,
-                k_r0=k_r0,
+                k_r0=k_r0 if a == b else 2.0 * k_r0,
                 E_kr=E_kr,
                 k_d0=getattr(material, "k_d0", 0.0),
                 E_kd=getattr(material, "E_kd", 0.0),
