@@ -273,8 +273,9 @@ def test_ufl_phase_of_many_pulses_is_exact():
 # --------------------------------------------------------------------------- surface concentration
 
 
-def _previous_surface_concentration(phi, phi_tot, T, D0, E_eV, R_p, Kr0=None, E_Kr=None):
-    """The previous hisp implementation (make_surface_concentration_time_function)."""
+def _reference_surface_concentration(phi, phi_tot, T, D0, E_eV, R_p, Kr0=None, E_Kr=None):
+    """The previous hisp implementation (make_surface_concentration_time_function), with
+    2 K_r in the recombination term (the release law of the Robin option)."""
     kB_J, eV_to_J = 1.380649e-23, 1.602176634e-19
     if phi == 0:
         return 0.0
@@ -282,17 +283,30 @@ def _previous_surface_concentration(phi, phi_tot, T, D0, E_eV, R_p, Kr0=None, E_
     value = phi * R_p / D
     if Kr0 is not None and phi_tot > 0:
         K_r = Kr0 * np.exp(-(float(E_Kr) * eV_to_J if E_Kr is not None else 0.0) / (kB_J * T))
-        value += phi / np.sqrt(K_r * phi_tot)
+        value += phi / np.sqrt(2 * K_r * phi_tot)
     return value
 
 
 @pytest.mark.parametrize("Kr0, E_Kr", [(None, None), (7.94e-17, -2.0), (3e-25, 0.0)])
 @pytest.mark.parametrize("phi, phi_tot", [(0.0, 0.0), (1e20, 2e20), (5e19, 5e19)])
 @pytest.mark.parametrize("T", [343.0, 800.0])
-def test_surface_concentration_matches_previous(Kr0, E_Kr, phi, phi_tot, T):
+def test_surface_concentration_matches_reference(Kr0, E_Kr, phi, phi_tot, T):
     value = surface_concentration(phi, phi_tot, T, 4.1e-7, 0.39, 3e-9, K_r0=Kr0, E_Kr=E_Kr)
-    expected = _previous_surface_concentration(phi, phi_tot, T, 4.1e-7, 0.39, 3e-9, Kr0, E_Kr)
+    expected = _reference_surface_concentration(phi, phi_tot, T, 4.1e-7, 0.39, 3e-9, Kr0, E_Kr)
     assert float(value) == pytest.approx(expected, rel=1e-14)
+
+
+def test_surface_concentration_balances_the_robin_release():
+    """Without the diffusion term (R_p = 0), the surface concentrations of a D/T mixture
+    are those at which the Robin option (K_r for like pairs, 2 K_r for mixed pairs)
+    releases each implanted flux: flux_i = 2 K_r c_i c_tot."""
+    K_r, flux = 3e-25, {"D": 1e20, "T": 3e19}
+    flux_total = sum(flux.values())
+    c = {iso: float(surface_concentration(f, flux_total, 800.0, 4.1e-7, 0.39, 0.0, K_r0=K_r, E_Kr=0.0))
+         for iso, f in flux.items()}
+    c_total = sum(c.values())
+    for iso in flux:
+        assert 2 * K_r * c[iso] * c_total == pytest.approx(flux[iso], rel=1e-12)
 
 
 def test_surface_concentration_without_flux_is_zero_in_ufl():

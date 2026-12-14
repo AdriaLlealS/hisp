@@ -395,8 +395,15 @@ eV_to_J = 1.602176634e-19  # J/eV
 def surface_concentration(flux, flux_total, T_surface, D_0, E_D, implantation_range, K_r0=None, E_Kr=0.0):
     """Analytical mobile concentration at the plasma-facing surface (m^-3).
 
-    c = flux * R_p / D(T) + flux / sqrt(K_r(T) * flux_total)
+    c = flux * R_p / D(T) + flux / sqrt(2 K_r(T) * flux_total)
 
+    The second term is the concentration at which recombination releases the implanted
+    flux, with the release law of the Robin option (FESTIM 2 SurfaceReactionBC, with 2 K_r
+    for mixed isotope pairs): K_r c_tot^2 molecules, i.e. isotope i leaves at
+    2 K_r c_i c_tot atoms. With sum_i 2 K_r c_i c_tot = flux_total and
+    c_i / c_tot = flux / flux_total, c_i = flux / sqrt(2 K_r flux_total). The same K_r
+    then gives the same surface concentration with both options. (FESTIM 1's
+    ImplantationDirichlet had no factor 2: its RecombinationFlux released K_r c^2 atoms.)
     The second term is only added if ``K_r0`` is given and is zero without flux.
 
     Args:
@@ -416,6 +423,6 @@ def surface_concentration(flux, flux_total, T_surface, D_0, E_D, implantation_ra
         K_r = K_r0 * ops.exp(-(E_Kr or 0.0) * eV_to_J / (kB_J * T_surface))
         # the unused branch must stay finite when there is no flux
         has_flux = ops.gt(flux_total, 0.0)
-        recombination = flux / ops.sqrt(K_r * ops.conditional(has_flux, flux_total, 1.0))
+        recombination = flux / ops.sqrt(2.0 * K_r * ops.conditional(has_flux, flux_total, 1.0))
         value = value + ops.conditional(has_flux, recombination, 0.0)
     return value
