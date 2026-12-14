@@ -34,6 +34,22 @@ def _reset_solver_after_failure(problem):
     problem.create_solver()
 
 
+def _failure_reason(problem, error) -> str:
+    """Short description of why a time step failed, for the log."""
+    try:
+        reason = problem.solver.solver.getConvergedReason()
+    except Exception:  # the solver may be unusable after the error
+        reason = None
+    if isinstance(error, PETSc.Error):
+        what = f"PETSc error {error.ierr}"
+        cause = error.__cause__ or error.__context__
+        if cause is not None:
+            what += f" from {type(cause).__name__}: {str(cause).splitlines()[0] if str(cause) else ''}"
+    else:
+        what = str(error).splitlines()[0] if str(error) else type(error).__name__
+    return what if reason is None else f"{what}; SNES reason {reason}"
+
+
 def retry_failed_steps(problem, cutback=CUTBACK_FACTOR, max_retries=MAX_STEP_RETRIES):
     """Make ``problem`` retry a time step with a smaller step when Newton fails.
 
@@ -49,9 +65,10 @@ def retry_failed_steps(problem, cutback=CUTBACK_FACTOR, max_retries=MAX_STEP_RET
             t, dt = float(problem.t), float(problem.dt)
             try:
                 return iterate()
-            except (PETSc.Error, AssertionError):
+            except (PETSc.Error, AssertionError) as error:
                 if retry == max_retries:
                     raise
+                reason = _failure_reason(problem, error)  # read from the failed solver
                 _reset_solver_after_failure(problem)
                 problem.t.value = t
                 problem.u.x.array[:] = problem.u_n.x.array
@@ -61,7 +78,7 @@ def retry_failed_steps(problem, cutback=CUTBACK_FACTOR, max_retries=MAX_STEP_RET
                 if getattr(problem, "progress_bar", None) is not None:
                     problem.progress_bar.update(-min(dt, problem.settings.final_time - t))
                 print(
-                    f"[hisp] Newton did not converge at t={t + dt:.6g} s (dt={dt:.4g} s), "
+                    f"[hisp] Newton did not converge at t={t + dt:.10g} s (dt={dt:.4g} s; {reason}), "
                     f"retrying with dt={dt * cutback:.4g} s",
                     flush=True,
                 )
